@@ -1,4 +1,5 @@
 ﻿# -*- coding: utf-8 -*-
+# © BogDIC
 """Panels Scraper for ComicRack CE. Independent Startup menu and Books command."""
 import clr
 import re
@@ -24,7 +25,7 @@ from System.Windows.Forms import (Form, Label, TextBox, Button, CheckBox, ComboB
     DataGridViewAutoSizeColumnsMode, DataGridViewSelectionMode, SizeType, RowStyle,
     ColumnStyle, ScrollBars, FlowDirection, DataGridViewEditMode)
 
-VERSION = '0.2.0'
+VERSION = '0.2.1'
 BASE = 'https://www.panels.in.ua'
 USER_AGENT = 'PanelsScraper/' + VERSION + ' (ComicRack metadata importer)'
 MAX_BYTES = 2 * 1024 * 1024
@@ -1107,6 +1108,7 @@ class ScrapeDialog(Form):
 
         self.note = Label()
         self.note.Dock, self.note.TextAlign = DockStyle.Fill, ContentAlignment.MiddleLeft
+        self.note.AutoEllipsis = True
         layout.Controls.Add(self.note, 0, 6)
 
         bottom = TableLayoutPanel()
@@ -1190,7 +1192,7 @@ class ScrapeDialog(Form):
             self.auto_search()
 
     def update_position(self):
-        self.Text = ('Panels Scraper ' + VERSION + ' — ' + text(self.position) +
+        self.Text = ('Panels Scraper v.' + VERSION + '. by © BogDIC — ' + text(self.position) +
                      '/' + text(self.position + len(self.queue)))
         self.skip.Enabled = not self.worker.IsBusy and not self.saving
 
@@ -1893,7 +1895,7 @@ def _install_menu(owner):
         view.ControlAdded += link.bind
 
 
-#@Name Panels: головне меню (0.2.0)
+#@Name Panels: головне меню (0.2.1)
 #@Hook Startup
 #@Key PanelsScraperMenu
 #@Description Додати меню Panels для відкриття виділених коміксів або вибору файлу.
@@ -1917,7 +1919,7 @@ def PanelsMenuStart():
         _log('startup_error', error)
 
 
-#@Name Panels: завантажити відомості (0.2.0)
+#@Name Panels: завантажити відомості (0.2.1)
 #@Hook Books
 #@Key PanelsScraper
 #@Image PanelsP.png
