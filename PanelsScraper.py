@@ -1,6 +1,6 @@
 ﻿# -*- coding: utf-8 -*-
 # © BogDIC
-"""Panels Scraper for ComicRack CE. Independent Startup menu and Books command."""
+"""Panels Scraper for ComicRack CE. Optional context command and modeless edition cover preview."""
 import clr
 import re
 import time
@@ -8,24 +8,25 @@ import datetime
 clr.AddReference('System')
 clr.AddReference('System.Windows.Forms')
 clr.AddReference('System.Drawing')
-from System import Environment, Guid, DateTime, String, Array, Char, Action, Object
-from System.IO import Path, Directory, File, FileInfo, StreamReader
+from System import Environment, Guid, DateTime, String, Array, Char, Action, Object, Byte, AppDomain
+from System.IO import Path, Directory, File, FileInfo, StreamReader, MemoryStream
 from System.Threading import Thread
 from System.Net import WebUtility, HttpWebRequest, DecompressionMethods
 from System.Text import Encoding, UTF8Encoding, StringBuilder
 from System.Text.RegularExpressions import Regex, RegexOptions
 from System.Windows.Forms import DataGridViewColumnSortMode
 from System.ComponentModel import BackgroundWorker
-from System.Drawing import Size, Point, ContentAlignment, SystemColors
+from System.Drawing import Size, Point, ContentAlignment, SystemColors, Color, Image, Bitmap
 from System.Windows.Forms import (Form, Label, TextBox, Button, CheckBox, ComboBox, ComboBoxStyle,
-    Control, MethodInvoker, FormWindowState, Screen, Cursor, MenuStrip, Timer, ToolStrip, ToolStripButton,
-    ToolStripMenuItem, ToolStripSeparator, OpenFileDialog, DialogResult,
+    Control, MethodInvoker, FormWindowState, Screen, Cursor, Timer, ToolStrip, ToolStripButton,
+    ToolStripMenuItem, LinkLabel, OpenFileDialog, DialogResult,
+    PictureBox, PictureBoxSizeMode, CloseReason, FormBorderStyle,
     TableLayoutPanel, FlowLayoutPanel, Panel, Padding, DockStyle, AnchorStyles,
     AutoScaleMode, FormStartPosition, DataGridView, DataGridViewCheckBoxColumn, DataGridViewTextBoxColumn,
     DataGridViewAutoSizeColumnsMode, DataGridViewSelectionMode, SizeType, RowStyle,
     ColumnStyle, ScrollBars, FlowDirection, DataGridViewEditMode)
 
-VERSION = '0.2.1'
+VERSION = '0.3.0'
 BASE = 'https://www.panels.in.ua'
 USER_AGENT = 'PanelsScraper/' + VERSION + ' (ComicRack metadata importer)'
 MAX_BYTES = 2 * 1024 * 1024
@@ -79,6 +80,39 @@ def _log(stage, error=None):
     except Exception:
         # An unavailable log must never prevent a dialog from opening.
         pass
+
+
+def _options():
+    values = {'cover':True, 'direct':True}
+    try:
+        path = Path.Combine(_data_dir(), 'options.ini')
+        if File.Exists(path):
+            for line in File.ReadAllLines(path):
+                key, unused, value = text(line).partition('=')
+                if key in values and value in ('0', '1'):
+                    values[key] = value == '1'
+    except Exception as error:
+        _log('options_read_error', error)
+    return values
+
+
+def _store_options(cover, direct):
+    # Keep these outside the replaced plugin directory, separately from the
+    # "overwrite" checkbox which must always reset for each new book.
+    folder = _data_dir()
+    Directory.CreateDirectory(folder)
+    path = Path.Combine(folder, 'options.ini')
+    tmp = path + '.' + Guid.NewGuid().ToString('N') + '.tmp'
+    try:
+        content = 'cover=%d\r\ndirect=%d\r\n' % (int(cover), int(direct))
+        File.WriteAllText(tmp, content, UTF8Encoding(False))
+        if File.Exists(path):
+            File.Replace(tmp, path, None)
+        else:
+            File.Move(tmp, path)
+    finally:
+        if File.Exists(tmp):
+            File.Delete(tmp)
 
 
 def normalize_book_url(value):
@@ -317,7 +351,15 @@ def parse_book(html, url):
             custom[target] = values[label]
     if schema.get('isbn') and 'Panels.ISBN' not in custom:
         custom['Panels.ISBN'] = clean(schema['isbn'])
-    image = clean(schema.get('image')) if isinstance(schema.get('image'), basestring) else ''
+    image = clean(schema.get('image'))
+    if not _is_cover_url(image):
+        # Never take a recommendation or another volume's thumbnail as
+        # the cover. Look for a photo with this exact book title.
+        for picture in main.all('img'):
+            src = picture.attrs.get('src', '')
+            if _is_cover_url(src) and clean(picture.attrs.get('alt')) == title:
+                image = src
+                break
     if image.startswith('https://'):
         custom['Panels.CoverURL'] = image
     return {'url': url, 'title': title, 'fields': fields, 'custom': custom, 'linked': linked}
@@ -983,6 +1025,216 @@ def _different(books, known=None):
     return result
 
 
+# Public CDN used by the book cards. No arbitrary links, local files,
+# HTTP redirects, metadata from other book records or external viewers.
+_COVER_ROOT = 'https://pub-24f095c431e644d28901f47df2584582.r2.dev/items/books/'
+_COVER_LIMIT = 12 * 1024 * 1024
+
+
+def _is_cover_url(url):
+    return (isinstance(url, basestring) and len(url) < 2048 and url.startswith(_COVER_ROOT)
+            and bool(re.match(r'^[A-Za-z0-9_~%+.-]+(?:\?[^\s#\\]*)?$', url[len(_COVER_ROOT):]))
+            and '..' not in url and not re.search(r'%(?:2e|2f|5c)', url, re.I))
+
+
+def _fetch_cover(job):
+    if job.stopped or not _is_cover_url(job.url):
+        return None
+    req = HttpWebRequest.Create(job.url)
+    req.UserAgent = USER_AGENT
+    req.Accept = 'image/jpeg,image/png,image/webp'
+    req.Timeout = req.ReadWriteTimeout = 15000
+    req.AllowAutoRedirect = False
+    response = None
+    output = MemoryStream()
+    job.request = req
+    try:
+        if job.stopped:
+            return None
+        response = req.GetResponse()
+        if int(response.StatusCode) != 200 or response.ContentLength > _COVER_LIMIT:
+            raise PanelsError('cover_response')
+        stream = response.GetResponseStream()
+        block = Array.CreateInstance(Byte, 32768)
+        while not job.stopped:
+            count = stream.Read(block, 0, block.Length)
+            if not count:
+                return output.ToArray()
+            if output.Length + count > _COVER_LIMIT:
+                raise PanelsError('cover_too_large')
+            output.Write(block, 0, count)
+    except Exception as error:
+        if response is None:
+            response = getattr(error, 'Response', None)
+        raise
+    finally:
+        job.request = None
+        output.Dispose()
+        if response is not None:
+            response.Close()
+
+
+def _image_kind(data):
+    # Reject oversized raster dimensions before asking the native decoder
+    # to allocate a bitmap. Only the three formats used by the site.
+    n = data.Length
+    if n < 30 or n > _COVER_LIMIT:
+        raise PanelsError('cover_size')
+    def le(i, k):
+        return sum(int(data[i+j]) << (j*8) for j in range(k))
+    def big(i, k):
+        return sum(int(data[i+j]) << ((k-j-1)*8) for j in range(k))
+    width = height = 0
+    if big(0,4) == 0x89504e47 and big(4,4) == 0x0d0a1a0a:
+        kind = 'png'
+        width, height = big(16,4), big(20,4)
+    elif big(0,2) == 0xffd8:
+        kind = 'jpg'
+        pos = 2
+        while pos+9 < n and data[pos] == 255:
+            marker = int(data[pos+1])
+            if marker == 255:
+                pos += 1
+                continue
+            if marker in (0xc0,0xc1,0xc2,0xc3,0xc5,0xc6,0xc7,0xc9,0xca,0xcb,0xcd,0xce,0xcf):
+                width, height = big(pos+7,2), big(pos+5,2)
+                break
+            length = big(pos+2,2)
+            if marker in (0xd9,0xda) or length < 2:
+                break
+            pos += length + 2
+    elif Encoding.ASCII.GetString(data,0,4) == 'RIFF' and Encoding.ASCII.GetString(data,8,4) == 'WEBP':
+        kind = 'webp'
+        fmt = Encoding.ASCII.GetString(data,12,4)
+        if fmt == 'VP8X':
+            width, height = 1+le(24,3), 1+le(27,3)
+        elif fmt == 'VP8 ':
+            width, height = le(26,2) & 16383, le(28,2) & 16383
+        elif fmt == 'VP8L':
+            bits = le(21,4)
+            width, height = 1+(bits & 16383), 1+((bits >> 14) & 16383)
+    if not width or not height or max(width, height) > 12000 or width*height > 24000000:
+        raise PanelsError('cover_format')
+    return kind
+
+
+def _decode_cover(data):
+    if _image_kind(data) == 'webp':
+        from cYo.Projects.ComicRack.Engine.IO.Provider import WebpImage
+        return WebpImage.DecodeFromBytes(data, data.Length)
+    stream = MemoryStream(data, False)
+    original = None
+    try:
+        original = Image.FromStream(stream)
+        return Bitmap(original)
+    finally:
+        if original is not None:
+            original.Dispose()
+        stream.Dispose()
+
+
+class CoverJob(object):
+    """Each result belongs to just one preview. Never block the metadata worker."""
+    def __init__(self, url, complete):
+        self.url, self.complete = url, complete
+        self.request, self.stopped = None, False
+        self.worker = BackgroundWorker()
+        self.worker.DoWork += self.load
+        self.worker.RunWorkerCompleted += self.finish
+
+    def stop(self):
+        self.stopped = True
+        self.complete = None
+        request = self.request
+        if request is not None:
+            try:
+                request.Abort()
+            except Exception:
+                pass
+
+    def load(self, sender, event):
+        data = _fetch_cover(self)
+        if data is not None and not self.stopped:
+            event.Result = _decode_cover(data)
+
+    def finish(self, sender, event):
+        try:
+            img = event.Result if event.Error is None else None
+            if self.stopped or self.complete is None:
+                if img is not None:
+                    img.Dispose()
+                return
+            if event.Error is not None:
+                _log('cover_error', event.Error)
+            self.complete(self, img)
+        finally:
+            self.complete = None
+            self.worker.Dispose()
+
+
+def _side_space(screen, minimum):
+    space = screen.Width - minimum - 24
+    if space < 184:
+        return 0
+    return min(420, max(250, int(screen.Width*0.26)), space)
+
+
+class CoverWindow(Form):
+    def __init__(self):
+        Form.__init__(self)
+        self.Name = 'PanelsCoverWindow'
+        self.ShowInTaskbar = self.ShowIcon = False
+        self.StartPosition = FormStartPosition.Manual
+        self.FormBorderStyle = FormBorderStyle.SizableToolWindow
+        self.MinimumSize = Size(176, 240)
+        self.Padding = Padding(5)
+        self.BackColor = Color.FromArgb(30, 32, 36)
+        self.picture = PictureBox()
+        self.picture.Dock = DockStyle.Fill
+        self.picture.SizeMode = PictureBoxSizeMode.Zoom
+        self.picture.TabStop = False
+        self.message = Label()
+        self.message.Dock = DockStyle.Fill
+        self.message.Padding = Padding(12)
+        self.message.UseMnemonic = False
+        self.message.TextAlign = ContentAlignment.MiddleCenter
+        self.message.ForeColor = Color.WhiteSmoke
+        self.Controls.Add(self.picture)
+        self.Controls.Add(self.message)
+
+    def place(self, parent):
+        area = Screen.FromControl(parent).WorkingArea
+        side = _side_space(area, parent.MinimumSize.Width)
+        width = side or min(293, area.Width//2)
+        right = area.Right - parent.Right - 16
+        left = parent.Left - area.Left - 16
+        if side and max(left, right) < side and parent.WindowState == FormWindowState.Normal:
+            # The preview may have been enabled after a centered launch.
+            _position(parent, parent)
+            right = area.Right - parent.Right - 16
+            left = parent.Left - area.Left - 16
+        if max(left, right) >= 184:
+            width = min(width, max(left, right))
+            x = parent.Right+8 if right >= width else parent.Left-8-width
+        else:
+            # A maximized scraper (or a narrow monitor) has no free side.
+            # Keep the floating window movable and the toolbar reachable.
+            x = area.Right - width - 8
+        height = min(area.Height-16, int(width*1.5)+28)
+        self.Size = Size(width, height)
+        y = max(area.Top+8, min(parent.Top+(parent.Height-height)//2,area.Bottom-height-8))
+        self.Location = Point(x, y)
+
+    def display(self, img=None, message=''):
+        old = self.picture.Image
+        self.picture.Image = img
+        if old is not None and old is not img:
+            old.Dispose()
+        self.message.Text = message
+        self.message.Visible = img is None
+        self.picture.Visible = img is not None
+
+
 class ScrapeDialog(Form):
     def __init__(self, books, backup_dir):
         Form.__init__(self)
@@ -992,6 +1244,7 @@ class ScrapeDialog(Form):
         self.saving = False
         self.detail_window = None
         self.pending_close = False
+        self.cover_window = self.cover_job = None
         self.started = self.setting_query = self.filling = False
         self.matches, self.remaining = [], []
         self.ShowInTaskbar = True
@@ -1026,9 +1279,36 @@ class ScrapeDialog(Form):
         header.Controls.Add(self.pick, 1, 0)
         layout.Controls.Add(header, 0, 0)
 
-        self.hint = Label()
-        self.hint.Dock, self.hint.TextAlign = DockStyle.Fill, ContentAlignment.MiddleLeft
-        layout.Controls.Add(self.hint, 0, 1)
+        prefs = _options()
+        switches = TableLayoutPanel()
+        switches.Name = 'PanelsOptions'
+        switches.Dock, switches.Margin = DockStyle.Fill, Padding(0)
+        switches.ColumnCount, switches.RowCount = 3, 1
+        switches.ColumnStyles.Add(ColumnStyle(SizeType.AutoSize))
+        switches.ColumnStyles.Add(ColumnStyle(SizeType.AutoSize))
+        switches.ColumnStyles.Add(ColumnStyle(SizeType.Percent, 100))
+        switches.RowStyles.Add(RowStyle(SizeType.Percent, 100))
+        self.show_cover = CheckBox()
+        self.show_direct = CheckBox()
+        for i, (box, key, label) in enumerate((
+                (self.show_cover, 'cover', 'Показувати обкладинку'),
+                (self.show_direct, 'direct', 'Пункт «Panels» над «Автоматизацією»'))):
+            box.Name = 'PanelsOption_' + key
+            box.Text = label
+            box.AutoSize = True
+            box.Anchor = AnchorStyles.Left
+            box.Margin = Padding(4, 2, 18, 2)
+            box.Checked = prefs[key]
+            box.CheckedChanged += self.on_option
+            switches.Controls.Add(box, i, 0)
+        self.log_link = LinkLabel()
+        self.log_link.Text = 'Журнал запуску'
+        self.log_link.AutoSize = True
+        self.log_link.Anchor = AnchorStyles.Right
+        self.log_link.Margin = Padding(4, 2, 10, 2)
+        self.log_link.LinkClicked += self.on_log
+        switches.Controls.Add(self.log_link, 2, 0)
+        layout.Controls.Add(switches, 0, 1)
 
         query_row = TableLayoutPanel()
         query_row.Dock, query_row.ColumnCount = DockStyle.Fill, 3
@@ -1177,7 +1457,6 @@ class ScrapeDialog(Form):
         finally:
             self.setting_query = False
         self.caption.Text = filename or self.query.Text or 'Комікс'
-        self.hint.Text = 'Пошук автоматичний. За потреби уточніть назву або вставте посилання на картку «Панельок».'
         self.status.Text = 'Готую пошук…'
         if not self.was_in_library:
             self.note.Text = 'Запис може бути тимчасовим. Щоб зберегти дані, додайте комікс до бібліотеки.'
@@ -1202,6 +1481,7 @@ class ScrapeDialog(Form):
         self.empty_view.Visible = True
 
     def clear_preview(self):
+        self.clear_cover()
         if self.detail_window is not None and not self.detail_window.IsDisposed:
             self.detail_window.Close()
         self.detail_window = None
@@ -1224,7 +1504,7 @@ class ScrapeDialog(Form):
             return
         self.queue.extend(new)
         self.update_position()
-        self.hint.Text = ('У черзі ще ' + text(len(self.queue)) +
+        self.note.Text = ('У черзі ще ' + text(len(self.queue)) +
                           '. Для переходу натисніть «Застосувати» або «Пропустити».')
         _log('queued_books=' + text(len(new)))
 
@@ -1350,7 +1630,8 @@ class ScrapeDialog(Form):
         elif kind in ('link','choice') or work.get('saved'):
             self.status.Text = 'Завантажую картку видання з «Панельок»…'
         else:
-            self.status.Text = 'Шукаю комікс на сайті «Панельки»…'
+            self.status.Text = ('Шукаю комікс на сайті «Панельки»…\r\n'
+                                'У полі пошуку можна вказати назву або посилання на видання.')
         _log('lookup_' + kind)
         try:
             self.worker.RunWorkerAsync(work)
@@ -1456,6 +1737,85 @@ class ScrapeDialog(Form):
         self.grid.Visible = True
         self.toggle_inputs()
         _log('preview fields=' + text(len(self.rows)))
+        self.refresh_cover()
+
+    def on_log(self, sender, event):
+        try:
+            _menu_log(self)
+        except Exception as error:
+            show_error(self, error)
+
+    def on_option(self, sender, event):
+        if self.pending_close or self.Disposing or self.IsDisposed:
+            return
+        if sender == self.show_direct:
+            if _automation is not None:
+                _automation.set_direct(self.show_direct.Checked)
+        else:
+            self.refresh_cover()
+        try:
+            _store_options(self.show_cover.Checked, self.show_direct.Checked)
+        except Exception as error:
+            _log('options_save_error', error)
+            self.note.Text = 'Не вдалося зберегти налаштування. Вони діятимуть до закриття вікна.'
+
+    def clear_cover(self):
+        job, self.cover_job = self.cover_job, None
+        if job is not None:
+            job.stop()
+        win = self.cover_window
+        if win is not None and not win.IsDisposed and not win.Disposing:
+            win.display()
+            win.Hide()
+
+    def cover_closed(self, sender, event):
+        if self.cover_window != sender:
+            return
+        self.cover_window = None
+        if not sender.picture.IsDisposed:
+            sender.display()
+        if event.CloseReason == CloseReason.UserClosing and not self.pending_close:
+            self.show_cover.Checked = False
+
+    def refresh_cover(self):
+        self.clear_cover()
+        if self.pending_close or not self.show_cover.Checked or not self.metadata:
+            return
+        try:
+            url = self.metadata.get('custom', {}).get('Panels.CoverURL', '')
+            win = self.cover_window
+            if win is None or win.IsDisposed:
+                win = self.cover_window = CoverWindow()
+                win.FormClosed += self.cover_closed
+                win.place(self)
+            elif not any(s.WorkingArea.IntersectsWith(win.Bounds) for s in Screen.AllScreens):
+                win.place(self)
+            win.Text = 'Обкладинка — ' + self.metadata['title']
+            win.picture.AccessibleName = win.Text
+            valid = _is_cover_url(url)
+            win.display(None, 'Завантажую обкладинку…' if valid else 'Для цього видання немає обкладинки.')
+            focused = self.ContainsFocus or Form.ActiveForm == self
+            win.Show(self)
+            if focused:
+                self.Activate()
+            if valid:
+                job = self.cover_job = CoverJob(url, self.cover_ready)
+                job.worker.RunWorkerAsync()
+        except Exception as error:
+            _log('cover_open_error', error)
+            self.clear_cover()
+            self.note.Text = 'Не вдалося відкрити обкладинку. Відомості можна застосувати.'
+
+    def cover_ready(self, job, img):
+        win = self.cover_window
+        if (self.cover_job is not job or self.pending_close or self.IsDisposed or self.Disposing
+                or not self.show_cover.Checked or win is None or win.IsDisposed or win.Disposing):
+            if img is not None:
+                img.Dispose()
+            return
+        self.cover_job = None
+        win.display(img, '' if img is not None else
+                    'Не вдалося завантажити обкладинку.\r\n\r\nВимкніть і знову ввімкніть її показ, щоб повторити спробу.')
 
     def on_overwrite(self, sender, event):
         for index, row in enumerate(self.rows):
@@ -1523,6 +1883,7 @@ class ScrapeDialog(Form):
             return
         self.pending_close = True
         self.client.stopped = True
+        self.clear_cover()
 
     def on_closed(self, sender, event):
         global _window
@@ -1548,8 +1909,12 @@ def _position(form, parent):
             form.WindowState = FormWindowState.Normal
         width, height = max(1, area.Width - 12), max(1, area.Height - 12)
         form.MinimumSize = Size(min(form.MinimumSize.Width, width), min(form.MinimumSize.Height, height))
+        side = _side_space(area, form.MinimumSize.Width) if form.show_cover.Checked else 0
+        if side:
+            width = area.Width - side - 24
         form.Size = Size(min(form.Width, width), min(form.Height, height))
-        form.Location = Point(area.Left + (area.Width - form.Width) // 2,
+        group = form.Width + (side+8 if side else 0)
+        form.Location = Point(area.Left + (area.Width - group) // 2,
                               area.Top + (area.Height - form.Height) // 2)
     except Exception as error:
         _log('monitor_fallback', error)
@@ -1577,7 +1942,10 @@ def _open_panels(books, owner):
         _log('reuse')
         if books:
             current.receive(books)
-        _position(current, parent)
+        if not current.Visible or not any(m.WorkingArea.IntersectsWith(current.Bounds) for m in Screen.AllScreens):
+            _position(current, parent)
+            if current.cover_window is not None and not current.cover_window.IsDisposed:
+                current.cover_window.place(current)
         if not current.Visible:
             current.Show()
         current.foreground()
@@ -1602,6 +1970,7 @@ def _open_panels(books, owner):
         _log('visible=' + text(dialog.Visible))
     except Exception:
         _window = None
+        dialog.clear_cover()
         dialog.Dispose()
         raise
 
@@ -1613,17 +1982,8 @@ def _failed(error):
             '\r\n\r\nЖурнал запуску — %LOCALAPPDATA%\\PanelsScraper\\launch.log')
 
 
-_MENU_ID = 'PanelsScraper_MainMenu_014'
+_automation = None
 _DIRECT_ID = 'PanelsScraper_Direct'
-
-
-def _main_strip(owner):
-    if not isinstance(owner, Form):
-        return None
-    for part in owner.Controls:
-        if isinstance(part, MenuStrip) and part.Name == 'mainMenuStrip':
-            return part
-    return owner.MainMenuStrip
 
 
 def _browsers(parent, visible_only=True):
@@ -1636,22 +1996,6 @@ def _browsers(parent, visible_only=True):
         elif child.HasChildren:
             for browser in _browsers(child, visible_only):
                 yield browser
-
-
-def _selected_books(owner):
-    from cYo.Projects.ComicRack.Engine import ComicBookFilterType
-    browsers = list(_browsers(owner))
-    focused = [b for b in browsers if b.ContainsFocus]
-    choices = focused or browsers
-    _log('browser_count=' + text(len(choices)))
-    if len(choices) != 1:
-        raise PanelsError('Не вдалося однозначно визначити активний список. '
-                          'Скористайтеся меню «Panels» → «Вибрати файл…».')
-    result = _different(choices[0].GetBookList(ComicBookFilterType.Selected))
-    if not result:
-        raise PanelsError('Виділіть комікс у «Теках» або «Бібліотеці» чи відкрийте '
-                          '«Panels» → «Вибрати файл…».')
-    return result
 
 
 def _pick_books(owner):
@@ -1675,7 +2019,7 @@ def _pick_books(owner):
     app = getattr(globals().get('ComicRack'), 'App', None)
     if app is None or not hasattr(app, 'GetBook'):
         raise PanelsError('Ця збірка ComicRack не надає доступу до файлу через GetBook. '
-                          'Виділіть комікс у списку й виберіть «Panels» → «Відкрити виділене».')
+                          'Виділіть комікс у списку й натисніть синю кнопку P.')
     result = []
     for path in files:
         book = app.GetBook(path)
@@ -1697,36 +2041,25 @@ def _menu_log(owner):
     detail.Activate()
 
 
-def _menu_click(owner, kind):
-    _log('menu_' + kind)
-    try:
-        if kind == 'log':
-            _menu_log(owner)
-            return
-        if kind == 'picker':
-            books = _pick_books(owner)
-        else:
-            books = _selected_books(owner)
-        if books:
-            _log('menu_books=' + text(len(books)))
-            _open_panels(books, owner)
-    except PanelsError as error:
-        _log('menu_input', error)
-        _notice(text(error))
-    except Exception as error:
-        _failed(error)
-
-
 class _AutomationLink(object):
     """One fallback for our own menu item, without replacing any ComicRack handlers."""
     def __init__(self, owner):
         self.owner = owner
         self.items = set()
+        self.shortcuts = set()
+        self.direct_enabled = _options()['direct']
         self.pending = None
         self.timer = Timer()
         self.timer.Interval = 280
         self.timer.Tick += self.check
         owner.FormClosed += self.shutdown
+
+    def set_direct(self, enabled):
+        self.direct_enabled = enabled
+        for direct in list(self.shortcuts):
+            if not direct.IsDisposed:
+                direct.Available = enabled
+        self.bind()
 
     def bind(self, sender=None, event=None):
         try:
@@ -1771,7 +2104,7 @@ class _AutomationLink(object):
         direct.Image = item.Image
 
         def clicked(sender, event):
-            if self.owner.IsDisposed or browser.IsDisposed or not item.Enabled:
+            if not self.direct_enabled or self.owner.IsDisposed or browser.IsDisposed or not item.Enabled:
                 return
             try:
                 # Use exactly this list's working P command, including the
@@ -1802,6 +2135,11 @@ class _AutomationLink(object):
             except Exception as error:
                 _failed(error)
 
+        def disposed(sender, event):
+            self.shortcuts.discard(sender)
+        direct.Disposed += disposed
+        direct.Available = self.direct_enabled
+        self.shortcuts.add(direct)
         direct.Click += clicked
         context.Items.Insert(context.Items.IndexOf(menu), direct)
         _log('context_ready')
@@ -1853,52 +2191,48 @@ class _AutomationLink(object):
         self.cancel()
         self.timer.Dispose()
         self.items.clear()
+        self.shortcuts.clear()
 
 
-def _install_menu(owner):
-    # Each PythonCommand is hosted in a separate IronPython engine. The
-    # delegate in this menu's own Tag routes the Books hook to the same form.
-    strip = _main_strip(owner)
-    if strip is None:
-        _log('missing_menustrip')
-        return
-    if strip.Items.ContainsKey(_MENU_ID):
-        _log('menu_present')
-        return
-    root = ToolStripMenuItem()
-    root.Name, root.Text = _MENU_ID, 'Panels'
-    root.ToolTipText = 'Panels Scraper ' + VERSION
-    def entry(kind, title):
-        item = ToolStripMenuItem()
-        item.Name, item.Text = _MENU_ID + '_' + kind, title
-        def clicked(sender, event):
-            _menu_click(owner, kind)
-        item.Click += clicked
-        root.DropDownItems.Add(item)
-    entry('selected', 'Відкрити виділене')
-    entry('picker', 'Вибрати файл…')
-    root.DropDownItems.Add(ToolStripSeparator())
-    entry('log', 'Журнал запуску')
+def _route_key(owner):
+    return 'BogDIC.PanelsScraper.Startup.' + text(owner.GetHashCode())
+
+
+def _install_link(owner):
+    # Startup and Books can run in separate IronPython scopes. Keep the
+    # shared .NET delegate scoped to the host form, independent of its menus.
+    global _automation
+    domain = AppDomain.CurrentDomain
+    key = _route_key(owner)
+    route = domain.GetData(key)
+    if route is not None:
+        return route
     link = _AutomationLink(owner)
+    _automation = link
     def receive(items):
         link.cancel()
-        _log('books_to_menu')
         _open_panels(_different(items), owner)
-    root.Tag = Action[Object](receive)
-    strip.Items.Add(root)
-    _log('menu_ready')
+    route = Action[Object](receive)
+    def detach(sender, event):
+        global _automation
+        if domain.GetData(key) == route:
+            domain.SetData(key, None)
+        if _automation is link:
+            _automation = None
+    owner.FormClosed += detach
+    domain.SetData(key, route)
     link.bind()
-    # Existing views include the inactive library and folder tabs. Recheck
-    # newly created views on activation, never in a permanent polling loop.
     owner.Activated += link.bind
     for view in owner.Controls.Find('mainView', True):
         view.ControlAdded += link.bind
+    _log('link_ready')
+    return route
 
 
-#@Name Panels: головне меню (0.2.1)
+#@Name Panels: контекстне меню (0.3.0)
 #@Hook Startup
 #@Key PanelsScraperMenu
-#@Description Додати меню Panels для відкриття виділених коміксів або вибору файлу.
+#@Description Підключити Panels до контекстного меню коміксів у бібліотеці й теках.
 def PanelsMenuStart():
     _log('startup')
     main = getattr(globals().get('ComicRack'), 'MainWindow', None)
@@ -1907,7 +2241,7 @@ def PanelsMenuStart():
         return
     def install():
         try:
-            _install_menu(main)
+            _install_link(main)
         except Exception as error:
             _log('menu_setup_error', error)
     try:
@@ -1919,7 +2253,7 @@ def PanelsMenuStart():
         _log('startup_error', error)
 
 
-#@Name Panels: завантажити відомості (0.2.1)
+#@Name Panels: завантажити відомості (0.3.0)
 #@Hook Books
 #@Key PanelsScraper
 #@Image PanelsP.png
@@ -1934,13 +2268,11 @@ def PanelsScraper(books):
 
         def run():
             try:
-                strip = _main_strip(owner)
-                if strip is not None and strip.Items.ContainsKey(_MENU_ID):
-                    route = strip.Items[_MENU_ID].Tag
-                    if route is not None:
-                        route.Invoke(books)
-                        return
-                _open_panels(_different(selection), owner)
+                if isinstance(owner, Form) and not owner.IsDisposed and not owner.Disposing:
+                    route = _install_link(owner)
+                    route.Invoke(Array[Object](selection))
+                else:
+                    _open_panels(_different(selection), owner)
             except Exception as error:
                 _failed(error)
 
